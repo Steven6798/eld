@@ -43,7 +43,10 @@ jobs:
             const ownerCommand = '/auto-approve';
             const reviewerCommand = '/reviewer-auto-approve';
 
-            const fail = message => core.setFailed(message);
+            const fail = message => {
+              core.setOutput('failure_reason', message);
+              core.setFailed(message);
+            };
             if (command !== ownerCommand && command !== reviewerCommand) {
               fail('Unrecognized automated approval command.');
               return;
@@ -56,12 +59,15 @@ jobs:
               fail('Automated approvals are available only to COLLABORATOR, MEMBER, or OWNER users.');
               return;
             }
+            // Only allowlisted command authors should receive a reply comment on validation failure.
+            core.setOutput('notify_failure', 'true');
 
             const { data: pull } = await github.rest.pulls.get({
               owner,
               repo,
               pull_number: pullNumber,
             });
+            core.setOutput('head_sha', pull.head.sha);
 
             // The PR author may use only the CI-gated mode; reviewers may use only reviewer mode.
             if (command === ownerCommand && actor.toLowerCase() !== pull.user.login.toLowerCase()) {
@@ -69,16 +75,13 @@ jobs:
               return;
             }
             if (command === reviewerCommand && actor.toLowerCase() === pull.user.login.toLowerCase()) {
-              fail('The pull request author cannot use /reviewer-auto-approve.');
+              fail('The pull request author cannot use /reviewer-auto-approve; use /auto-approve instead.');
               return;
             }
             if (pull.state !== 'open' || pull.draft) {
               fail('Automated approval is only available for open, ready-for-review pull requests.');
               return;
             }
-
-            // Keep all checks and the resulting approval tied to this exact revision.
-            core.setOutput('head_sha', pull.head.sha);
 
       # Step 2: the PR-author path requires green CI and green router test statuses.
       - name: Owner mode - verify checks
@@ -318,17 +321,19 @@ jobs:
             });
             core.info(`Approved ${headSha} after validating ${command} from @${actor}.`);
 
-      # Notify only failures from the authorized owner/reviewer paths; invalid or unauthorized
-      # comment commands do not generate reply comments.
+      # Notify failures from authorized approval requests, including role validation. Invalid
+      # commands and commenters outside the association allowlist do not generate reply comments.
       - name: Comment with the approval failure reason
         if: >-
           failure() &&
-          (steps.owner_gate.outcome == 'failure' ||
+          ((steps.validate.outcome == 'failure' &&
+            steps.validate.outputs.notify_failure == 'true') ||
+           steps.owner_gate.outcome == 'failure' ||
            steps.reviewer_gate.outcome == 'failure' ||
            steps.submit_approval.outcome == 'failure')
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          FAILURE_REASON: ${{ steps.owner_gate.outputs.failure_reason || steps.reviewer_gate.outputs.failure_reason || steps.submit_approval.outputs.failure_reason || 'The approval workflow encountered an unexpected error.' }}
+          FAILURE_REASON: ${{ steps.validate.outputs.failure_reason || steps.owner_gate.outputs.failure_reason || steps.reviewer_gate.outputs.failure_reason || steps.submit_approval.outputs.failure_reason || 'The approval workflow encountered an unexpected error.' }}
           VERIFIED_HEAD_SHA: ${{ steps.validate.outputs.head_sha }}
         with:
           script: |
@@ -336,9 +341,10 @@ jobs:
             const command = context.payload.comment.body;
             const headSha = process.env.VERIFIED_HEAD_SHA;
             const reason = process.env.FAILURE_REASON;
+            const revision = headSha ? `\`${headSha}\`` : 'the current PR revision';
             await github.rest.issues.createComment({
               ...context.repo,
               issue_number: context.payload.issue.number,
-              body: `@${actor} the automated approval request using \`${command}\` could not be completed for \`${headSha}\`.\n\n${reason}\n\nResolve the issue and post the command again when ready.`,
+              body: `@${actor} the automated approval request using \`${command}\` could not be completed for ${revision}.\n\n${reason}\n\nResolve the issue and use the appropriate command or retry when ready.`,
             });
             core.info(`Posted approval failure details for ${command} on ${headSha}.`);

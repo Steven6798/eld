@@ -1,5 +1,10 @@
 name: Automated PR approval
 
+# Both commands accept only commenters with COLLABORATOR, MEMBER, or OWNER
+# author association. /auto-approve is restricted to the PR author and requires
+# green CI plus green PR comment-router statuses. /reviewer-auto-approve is for
+# a non-author reviewer and skips check gating.
+
 on:
   issue_comment:
     types:
@@ -25,7 +30,9 @@ jobs:
       pull-requests: write
       statuses: read
     steps:
-      - name: Validate request and submit approval
+      # Step 1: authorize the caller and capture the exact PR revision.
+      - name: Validate requester and pull request
+        id: validate
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
@@ -36,10 +43,57 @@ jobs:
             const ownerCommand = '/auto-approve';
             const reviewerCommand = '/reviewer-auto-approve';
 
-            const fail = message => {
-              core.setFailed(message);
-            };
+            const fail = message => core.setFailed(message);
+            if (command !== ownerCommand && command !== reviewerCommand) {
+              fail('Unrecognized automated approval command.');
+              return;
+            }
 
+            // Match the PR comment router's allowlist using the comment author's association.
+            const allowed = new Set(['COLLABORATOR', 'MEMBER', 'OWNER']);
+            const association = context.payload.comment.author_association;
+            if (!allowed.has(association)) {
+              fail('Automated approvals are available only to COLLABORATOR, MEMBER, or OWNER users.');
+              return;
+            }
+
+            const { data: pull } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: pullNumber,
+            });
+
+            // The PR author may use only the CI-gated mode; reviewers may use only reviewer mode.
+            if (command === ownerCommand && actor.toLowerCase() !== pull.user.login.toLowerCase()) {
+              fail('Only the pull request author can use /auto-approve.');
+              return;
+            }
+            if (command === reviewerCommand && actor.toLowerCase() === pull.user.login.toLowerCase()) {
+              fail('The pull request author cannot use /reviewer-auto-approve.');
+              return;
+            }
+            if (pull.state !== 'open' || pull.draft) {
+              fail('Automated approval is only available for open, ready-for-review pull requests.');
+              return;
+            }
+
+            // Keep all checks and the resulting approval tied to this exact revision.
+            core.setOutput('head_sha', pull.head.sha);
+
+      # Step 2: the PR-author path requires green CI and green router test statuses.
+      - name: Owner mode - verify checks
+        id: owner_gate
+        if: github.event.comment.body == '/auto-approve'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          VERIFIED_HEAD_SHA: ${{ steps.validate.outputs.head_sha }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const pullNumber = context.payload.issue.number;
+            const headSha = process.env.VERIFIED_HEAD_SHA;
+
+            const fail = message => core.setFailed(message);
             const getPull = async () => {
               const { data } = await github.rest.pulls.get({
                 owner,
@@ -47,19 +101,6 @@ jobs:
                 pull_number: pullNumber,
               });
               return data;
-            };
-
-            const requireAdmin = async () => {
-              const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
-                owner,
-                repo,
-                username: actor,
-              });
-              if (data.permission !== 'admin') {
-                fail('Automated approvals are available only to repository admins.');
-                return false;
-              }
-              return true;
             };
 
             const getCheckRollup = async () => {
@@ -81,34 +122,150 @@ jobs:
               return result.repository.pullRequest?.statusCheckRollup;
             };
 
-            const pull = await getPull();
-            if (command !== ownerCommand && command !== reviewerCommand) {
-              fail('Unrecognized automated approval command.');
-              return;
-            }
-            if (!(await requireAdmin())) {
-              return;
-            }
-            if (command === ownerCommand && actor.toLowerCase() !== pull.user.login.toLowerCase()) {
-              fail('Only the pull request author can use /auto-approve.');
-              return;
-            }
-            if (command === reviewerCommand && actor.toLowerCase() === pull.user.login.toLowerCase()) {
-              fail('The pull request author cannot use /reviewer-auto-approve.');
-              return;
-            }
-            if (pull.state !== 'open' || pull.draft) {
-              fail('Automated approval is only available for open, ready-for-review pull requests.');
-              return;
-            }
+            const getRouterCheckStatuses = async sha => {
+              // The router publishes commit statuses, not GitHub check runs. Keep these
+              // context names in sync with checkDefinitions in pr-comment-router.yml.
+              const routerContexts = new Set([
+                'PR LLVM test suite',
+                'PR Relocation testing framework',
+                'PR Linux kernel boot',
+                'PR BusyBox',
+                'PR Reverse iterators',
+                'PR Zephyr',
+                'PR Thread Sanitizer',
+                'PR Address and Undefined Behavior Sanitizer',
+                'PR Windows CI',
+                'PR macOS CI',
+                'PR Memory with Origins Sanitizer',
+              ]);
+              const statuses = await github.paginate(
+                github.rest.repos.listCommitStatusesForRef,
+                { owner, repo, ref: sha, per_page: 100 },
+              );
+              const latestByContext = new Map();
+              for (const status of statuses) {
+                if (!routerContexts.has(status.context)) {
+                  continue;
+                }
+                const previous = latestByContext.get(status.context);
+                if (!previous ||
+                    Date.parse(status.created_at) > Date.parse(previous.created_at) ||
+                    (status.created_at === previous.created_at && status.id > previous.id)) {
+                  latestByContext.set(status.context, status);
+                }
+              }
+              return [...latestByContext.values()];
+            };
 
-            const headSha = pull.head.sha;
-            if (command === ownerCommand) {
+            const requireOwnerChecksGreen = async sha => {
+              // The combined rollup covers regular CI. Explicit statuses cover the test contexts
+              // published by the PR comment router.
               const rollup = await getCheckRollup();
               if (!rollup || rollup.state !== 'SUCCESS' || rollup.contexts.totalCount === 0) {
                 fail('The current head commit does not have a completed, successful check run.');
-                return;
+                return false;
               }
+
+              // Check the newest result for each router context on this SHA. Any requested test still
+              // pending or failed blocks approval; tests that were not requested have no status here.
+              const statuses = await getRouterCheckStatuses(sha);
+              const notSuccessful = statuses.filter(status => status.state !== 'success');
+              if (notSuccessful.length) {
+                const summary = notSuccessful
+                  .map(status => `${status.context}: ${status.state}`)
+                  .join(', ');
+                fail(`PR comment router checks must all succeed for ${sha}. Current results: ${summary}.`);
+                return false;
+              }
+              return true;
+            };
+
+            const pull = await getPull();
+            if (pull.state !== 'open' || pull.draft || pull.head.sha !== headSha) {
+              fail('The pull request changed or is no longer ready for review. Run the command again for the latest commit.');
+              return;
+            }
+            if (!(await requireOwnerChecksGreen(headSha))) {
+              return;
+            }
+
+            // Recheck the PR and checks before handing off to the shared approval step.
+            const latestPull = await getPull();
+            if (latestPull.state !== 'open' || latestPull.draft || latestPull.head.sha !== headSha) {
+              fail('The pull request changed while checks were being verified. Run the command again for the latest commit.');
+              return;
+            }
+            if (!(await requireOwnerChecksGreen(headSha))) {
+              return;
+            }
+
+            const finalPull = await getPull();
+            if (finalPull.state !== 'open' || finalPull.draft || finalPull.head.sha !== headSha) {
+              fail('The pull request changed while checks were being verified. Run the command again for the latest commit.');
+              return;
+            }
+
+      # Step 3: the reviewer path is eligible without CI or test results.
+      - name: Reviewer mode - skip check gates
+        id: reviewer_gate
+        if: github.event.comment.body == '/reviewer-auto-approve'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          VERIFIED_HEAD_SHA: ${{ steps.validate.outputs.head_sha }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const pullNumber = context.payload.issue.number;
+            const headSha = process.env.VERIFIED_HEAD_SHA;
+
+            const fail = message => core.setFailed(message);
+            const getPull = async () => {
+              const { data } = await github.rest.pulls.get({
+                owner,
+                repo,
+                pull_number: pullNumber,
+              });
+              return data;
+            };
+
+            const pull = await getPull();
+            if (pull.state !== 'open' || pull.draft || pull.head.sha !== headSha) {
+              fail('The pull request changed or is no longer ready for review. Run the command again for the latest commit.');
+              return;
+            }
+
+            core.info('Reviewer mode skips CI and PR check-result gates by design.');
+
+      # Step 4: both modes use the same idempotent, head-bound review submission.
+      - name: Submit automated approval
+        if: >-
+          steps.owner_gate.outcome == 'success' ||
+          steps.reviewer_gate.outcome == 'success'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          VERIFIED_HEAD_SHA: ${{ steps.validate.outputs.head_sha }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const pullNumber = context.payload.issue.number;
+            const actor = context.payload.comment.user.login;
+            const command = context.payload.comment.body;
+            const headSha = process.env.VERIFIED_HEAD_SHA;
+
+            const fail = message => core.setFailed(message);
+            const getPull = async () => {
+              const { data } = await github.rest.pulls.get({
+                owner,
+                repo,
+                pull_number: pullNumber,
+              });
+              return data;
+            };
+
+            const pull = await getPull();
+            if (pull.state !== 'open' || pull.draft || pull.head.sha !== headSha) {
+              fail('The pull request changed or is no longer ready for review. Run the command again for the latest commit.');
+              return;
             }
 
             const reviews = await github.paginate(
@@ -125,31 +282,22 @@ jobs:
               return;
             }
 
-            // Recheck the head immediately before posting the review. The owner
-            // path also rechecks its required checks to avoid approving stale results.
+            // Recheck the head after the review lookup, just before creating the review.
             const latestPull = await getPull();
             if (latestPull.state !== 'open' || latestPull.draft || latestPull.head.sha !== headSha) {
               fail('The pull request changed while the request was being verified. Run the command again for the latest commit.');
               return;
             }
-            if (command === ownerCommand) {
-              const latestRollup = await getCheckRollup();
-              if (!latestRollup || latestRollup.state !== 'SUCCESS' || latestRollup.contexts.totalCount === 0) {
-                fail('Checks are no longer successful for the current head commit.');
-                return;
-              }
-            }
 
-            const approvalReason = command === ownerCommand
-              ? `All reported checks passed for ${headSha}.`
-              : 'Requested by an authorized reviewer; this mode does not wait for CI or other checks.';
-
+            const modeDescription = command === '/auto-approve'
+              ? 'All reported checks, including any PR comment router checks, passed.'
+              : 'No CI or PR check results were required.';
             await github.rest.pulls.createReview({
               owner,
               repo,
               pull_number: pullNumber,
               commit_id: headSha,
               event: 'APPROVE',
-              body: `Automated approval requested by @${actor} using ${command}. ${approvalReason}\n\nThis is an automated approval and does not replace a human code review.`,
+              body: `Automated approval requested by @${actor} using ${command}. ${modeDescription} Verified commit: ${headSha}.\n\nThis is an automated approval and does not replace a reviewer's code review.`,
             });
             core.info(`Approved ${headSha} after validating ${command} from @${actor}.`);

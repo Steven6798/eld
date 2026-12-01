@@ -93,13 +93,16 @@ SHA, and one or more commands above separated by spaces. Use
 ## Pull request approvals
 
 For this workflow, configure the protected branch to require two approving
-reviews. A repository admin can request one automated approval from
-`github-actions[bot]` using either of these commands:
+reviews. The commenter must have a GitHub author association of `COLLABORATOR`,
+`MEMBER`, or `OWNER`, matching the PR comment router's allowlist. This checks
+the comment's association; it does not check for repository admin permission.
+An eligible user can request one automated approval from `github-actions[bot]`
+using the applicable command:
 
 | Who can use it | Comment | Approval condition |
 | --- | --- | --- |
-| PR author with repository admin access | `/auto-approve` | The PR is open and ready for review, and all checks in the current head commit's combined check rollup succeed. This includes checks requested through the PR comment router when their statuses are published on that commit. |
-| Reviewer with repository admin access (not the PR author) | `/reviewer-auto-approve` | No CI or check result is required. The PR must be open and ready for review. |
+| PR author with an allowed association | `/auto-approve` | The PR is open and ready for review, its combined check rollup succeeds, and every PR comment router check recorded for the current head commit succeeds. Pending or failed router checks block approval; checks that were not requested are not required. |
+| Non-author reviewer with an allowed association | `/reviewer-auto-approve` | No CI or check result is required. The PR must be open and ready for review. |
 
 The automated approval counts as one approval. A separate reviewer approval is
 still required to meet the two-approval rule. Both modes target the current

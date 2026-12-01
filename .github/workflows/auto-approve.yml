@@ -93,7 +93,10 @@ jobs:
             const pullNumber = context.payload.issue.number;
             const headSha = process.env.VERIFIED_HEAD_SHA;
 
-            const fail = message => core.setFailed(message);
+            const fail = message => {
+              core.setOutput('failure_reason', message);
+              core.setFailed(message);
+            };
             const getPull = async () => {
               const { data } = await github.rest.pulls.get({
                 owner,
@@ -162,7 +165,9 @@ jobs:
               // published by the PR comment router.
               const rollup = await getCheckRollup();
               if (!rollup || rollup.state !== 'SUCCESS' || rollup.contexts.totalCount === 0) {
-                fail('The current head commit does not have a completed, successful check run.');
+                const state = rollup?.state ?? 'missing';
+                const count = rollup?.contexts.totalCount ?? 0;
+                fail(`The current head commit's check rollup is not successful (state: ${state}, checks reported: ${count}). Wait for pending checks or fix failures, then rerun /auto-approve.`);
                 return false;
               }
 
@@ -218,7 +223,10 @@ jobs:
             const pullNumber = context.payload.issue.number;
             const headSha = process.env.VERIFIED_HEAD_SHA;
 
-            const fail = message => core.setFailed(message);
+            const fail = message => {
+              core.setOutput('failure_reason', message);
+              core.setFailed(message);
+            };
             const getPull = async () => {
               const { data } = await github.rest.pulls.get({
                 owner,
@@ -238,6 +246,7 @@ jobs:
 
       # Step 4: both modes use the same idempotent, head-bound review submission.
       - name: Submit automated approval
+        id: submit_approval
         if: >-
           steps.owner_gate.outcome == 'success' ||
           steps.reviewer_gate.outcome == 'success'
@@ -252,7 +261,10 @@ jobs:
             const command = context.payload.comment.body;
             const headSha = process.env.VERIFIED_HEAD_SHA;
 
-            const fail = message => core.setFailed(message);
+            const fail = message => {
+              core.setOutput('failure_reason', message);
+              core.setFailed(message);
+            };
             const getPull = async () => {
               const { data } = await github.rest.pulls.get({
                 owner,
@@ -301,3 +313,28 @@ jobs:
               body: `Automated approval requested by @${actor} using ${command}. ${modeDescription} Verified commit: ${headSha}.\n\nThis is an automated approval and does not replace a reviewer's code review.`,
             });
             core.info(`Approved ${headSha} after validating ${command} from @${actor}.`);
+
+      # Notify only failures from the authorized owner/reviewer paths; invalid or unauthorized
+      # comment commands do not generate reply comments.
+      - name: Comment with the approval failure reason
+        if: >-
+          failure() &&
+          (steps.owner_gate.outcome == 'failure' ||
+           steps.reviewer_gate.outcome == 'failure' ||
+           steps.submit_approval.outcome == 'failure')
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          FAILURE_REASON: ${{ steps.owner_gate.outputs.failure_reason || steps.reviewer_gate.outputs.failure_reason || steps.submit_approval.outputs.failure_reason || 'The approval workflow encountered an unexpected error.' }}
+          VERIFIED_HEAD_SHA: ${{ steps.validate.outputs.head_sha }}
+        with:
+          script: |
+            const actor = context.payload.comment.user.login;
+            const command = context.payload.comment.body;
+            const headSha = process.env.VERIFIED_HEAD_SHA;
+            const reason = process.env.FAILURE_REASON;
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: context.payload.issue.number,
+              body: `@${actor} the automated approval request using \`${command}\` could not be completed for \`${headSha}\`.\n\n${reason}\n\nResolve the issue and post the command again when ready.`,
+            });
+            core.info(`Posted approval failure details for ${command} on ${headSha}.`);

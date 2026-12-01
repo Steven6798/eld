@@ -51,6 +51,8 @@ jobs:
               fail('Unrecognized automated approval command.');
               return;
             }
+            // These are deliberate commands, so explain any rejection even to ineligible callers.
+            core.setOutput('notify_failure', 'true');
 
             // Match the PR comment router's allowlist using the comment author's association.
             const allowed = new Set(['COLLABORATOR', 'MEMBER', 'OWNER']);
@@ -59,8 +61,6 @@ jobs:
               fail('Automated approvals are available only to COLLABORATOR, MEMBER, or OWNER users.');
               return;
             }
-            // Only allowlisted command authors should receive a reply comment on validation failure.
-            core.setOutput('notify_failure', 'true');
 
             const { data: pull } = await github.rest.pulls.get({
               owner,
@@ -321,8 +321,7 @@ jobs:
             });
             core.info(`Approved ${headSha} after validating ${command} from @${actor}.`);
 
-      # Notify failures from authorized approval requests, including role validation. Invalid
-      # commands and commenters outside the association allowlist do not generate reply comments.
+      # Notify failures for recognized approval commands, including authorization failures.
       - name: Comment with the approval failure reason
         if: >-
           failure() &&

@@ -104,9 +104,10 @@ using the applicable command:
 | PR author with an allowed association | `/auto-approve` | The PR is open and ready for review, its combined check rollup succeeds, at least one PR comment router check has run on the current head commit, and every router check recorded for that commit succeeds. Pending or failed router checks block approval; unrequested checks are not required. |
 | Non-author reviewer with an allowed association | `/reviewer-auto-approve` | No CI or check result is required. The PR must be open and ready for review. |
 
-If an authorized request cannot be completed because checks are missing, pending,
-or failed, or the PR head changes during processing, the workflow posts a comment
-with the reason. Resolve the issue and post the command again.
+If a recognized approval command is rejected because the commenter is not on the
+allowlist, checks are missing, pending, or failed, or the PR head changes during
+processing, the workflow posts a comment with the reason. Resolve the issue and
+use the appropriate command again when ready.
 
 The automated approval counts as one approval. A separate reviewer approval is
 still required to meet the two-approval rule. Both modes target the current

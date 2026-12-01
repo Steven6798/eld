@@ -101,7 +101,7 @@ using the applicable command:
 
 | Who can use it | Comment | Approval condition |
 | --- | --- | --- |
-| PR author with an allowed association | `/auto-approve` | The PR is open and ready for review, its combined check rollup succeeds, and every PR comment router check recorded for the current head commit succeeds. Pending or failed router checks block approval; checks that were not requested are not required. |
+| PR author with an allowed association | `/auto-approve` | The PR is open and ready for review, its combined check rollup succeeds, at least one PR comment router check has run on the current head commit, and every router check recorded for that commit succeeds. Pending or failed router checks block approval; unrequested checks are not required. |
 | Non-author reviewer with an allowed association | `/reviewer-auto-approve` | No CI or check result is required. The PR must be open and ready for review. |
 
 If an authorized request cannot be completed because checks are missing, pending,
